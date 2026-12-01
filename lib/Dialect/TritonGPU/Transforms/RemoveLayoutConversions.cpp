@@ -3,6 +3,7 @@
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/IR/Dominance.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/Matchers.h"
@@ -24,8 +25,10 @@
 #include "triton/Dialect/TritonGPU/Transforms/Passes.h"
 #include "triton/Dialect/TritonGPU/Transforms/TritonGPUConversion.h"
 #include "triton/Dialect/TritonGPU/Transforms/Utility.h"
+#include "llvm/ADT/MapVector.h"
 #include <deque>
 #include <functional>
+#include <map>
 
 namespace mlir::triton::gpu {
 
@@ -1532,6 +1535,197 @@ bool LayoutRematerialization::hoistConvertIntoConditionals(
   return true;
 }
 
+// Retype loads duplicated in equivalent encodings (and the computation of
+// their operands) to a single spelling so that CSE can merge them.
+class EquivalentLoadLayoutCanonicalizer {
+public:
+  bool run(FuncOp funcOp) {
+    funcOp.walk([&](Block *block) {
+      SmallVector<LoadOp> loads;
+      for (Operation &op : *block) {
+        auto load = dyn_cast<LoadOp>(&op);
+        if (!load)
+          continue;
+        for (LoadOp earlier : loads) {
+          if (!isRespelling(earlier.getType(), load.getType()))
+            continue;
+          addSlice(earlier, /*respell=*/false);
+          addSlice(load, /*respell=*/true);
+          break;
+        }
+        loads.push_back(load);
+      }
+    });
+    if (toRespell.empty())
+      return false;
+
+    ScopedDiagnosticHandler quiet(funcOp.getContext(),
+                                  [](Diagnostic &) { return success(); });
+    // Definitions first: constants, then each block in program order.
+    SmallVector<Operation *> constants;
+    llvm::MapVector<Block *, SmallVector<Operation *>> byBlock;
+    for (Operation *op : toRespell) {
+      if (isa<arith::ConstantOp>(op))
+        constants.push_back(op);
+      else
+        byBlock[op->getBlock()].push_back(op);
+    }
+    for (Operation *op : constants)
+      respell(op);
+    for (auto &[block, ops] : byBlock) {
+      llvm::sort(ops, [](Operation *a, Operation *b) {
+        return a->isBeforeInBlock(b);
+      });
+      for (Operation *op : ops)
+        respell(op);
+    }
+
+    // Users that do not accept the new spelling get a conversion.
+    SetVector<Operation *> users;
+    for (Value value : retyped)
+      users.insert(value.user_begin(), value.user_end());
+    for (Operation *user : users)
+      if (!toRespell.contains(user) ||
+          failed(mlir::verify(user, /*verifyRecursively=*/false)))
+        restoreOperands(user);
+    return !retyped.empty();
+  }
+
+private:
+  static LayoutEncodingTrait getLayout(Type type) {
+    auto tensorType = dyn_cast<RankedTensorType>(type);
+    if (!tensorType)
+      return {};
+    return dyn_cast_or_null<LayoutEncodingTrait>(tensorType.getEncoding());
+  }
+
+  static bool isRespelling(Type a, Type b) {
+    auto aType = dyn_cast<RankedTensorType>(a);
+    auto bType = dyn_cast<RankedTensorType>(b);
+    if (!aType || !bType || aType == bType ||
+        aType.getShape() != bType.getShape() ||
+        aType.getElementType() != bType.getElementType())
+      return false;
+    auto aLayout = getLayout(aType);
+    auto bLayout = getLayout(bType);
+    return aLayout && bLayout &&
+           areLayoutsEquivalent(aType.getShape(), aLayout, bLayout);
+  }
+
+  void addSlice(LoadOp load, bool respell) {
+    SmallVector<Operation *> worklist{load.getOperation()};
+    DenseSet<Operation *> visited;
+    while (!worklist.empty()) {
+      Operation *op = worklist.pop_back_val();
+      if (!visited.insert(op).second)
+        continue;
+      if (respell) {
+        toRespell.insert(op);
+      } else {
+        for (Value result : op->getResults())
+          if (auto layout = getLayout(result.getType()))
+            spellings[SmallVector<int64_t>(
+                          cast<RankedTensorType>(result.getType()).getShape())]
+                .push_back(layout);
+      }
+      for (Value operand : op->getOperands()) {
+        Operation *def = operand.getDefiningOp();
+        if (!def)
+          continue;
+        // Constants may be hoisted out of the block.
+        if (isa<arith::ConstantOp>(def) ||
+            (def->getBlock() == load->getBlock() && def->getNumRegions() == 0 &&
+             isMemoryEffectFree(def)))
+          worklist.push_back(def);
+      }
+    }
+  }
+
+  RankedTensorType getCanonicalType(RankedTensorType type) const {
+    auto layout = getLayout(type);
+    auto it = spellings.find(SmallVector<int64_t>(type.getShape()));
+    if (!layout || it == spellings.end())
+      return type;
+    for (LayoutEncodingTrait other : it->second) {
+      if (other == layout)
+        return type;
+      if (areLayoutsEquivalent(type.getShape(), other, layout))
+        return type.cloneWithEncoding(other);
+    }
+    return type;
+  }
+
+  void restoreOperands(Operation *op) {
+    OpBuilder builder(op);
+    for (OpOperand &operand : op->getOpOperands()) {
+      auto it = originalType.find(operand.get());
+      if (it == originalType.end())
+        continue;
+      operand.set(ConvertLayoutOp::create(builder, op->getLoc(), it->second,
+                                          operand.get()));
+    }
+  }
+
+  void respell(Operation *op) {
+    SmallVector<std::pair<OpResult, RankedTensorType>> toRetype;
+    for (OpResult result : op->getResults()) {
+      auto type = dyn_cast<RankedTensorType>(result.getType());
+      if (!type)
+        continue;
+      auto canonical = getCanonicalType(type);
+      if (canonical != type)
+        toRetype.push_back({result, canonical});
+    }
+    if (toRetype.empty())
+      return;
+
+    if (auto constant = dyn_cast<arith::ConstantOp>(op)) {
+      auto dense = dyn_cast<DenseElementsAttr>(constant.getValue());
+      if (!dense)
+        return;
+      auto [result, canonical] = toRetype.front();
+      OpBuilder builder(op);
+      Value newConstant = arith::ConstantOp::create(builder, op->getLoc(),
+                                                    dense.reshape(canonical));
+      originalType[newConstant] = result.getType();
+      retyped.push_back(newConstant);
+      result.replaceAllUsesWith(newConstant);
+      toRespell.remove(op);
+      op->erase();
+      return;
+    }
+
+    // Keep the original types if the op does not verify with the new ones.
+    SmallVector<Type> oldTypes;
+    for (auto &[result, canonical] : toRetype) {
+      oldTypes.push_back(result.getType());
+      result.setType(canonical);
+    }
+    bool accepted = succeeded(mlir::verify(op, /*verifyRecursively=*/false));
+    for (auto [entry, oldType] : llvm::zip(toRetype, oldTypes)) {
+      if (!accepted) {
+        entry.first.setType(oldType);
+        continue;
+      }
+      originalType[entry.first] = oldType;
+      retyped.push_back(entry.first);
+    }
+  }
+
+  SetVector<Operation *> toRespell;
+  SmallVector<Value> retyped;
+  std::map<SmallVector<int64_t>, SmallVector<LayoutEncodingTrait>> spellings;
+  DenseMap<Value, Type> originalType;
+};
+
+static bool canonicalizeEquivalentLayouts(ModuleOp module) {
+  bool changed = false;
+  module.walk([&](FuncOp funcOp) {
+    changed |= EquivalentLoadLayoutCanonicalizer().run(funcOp);
+  });
+  return changed;
+}
+
 bool backwardRematerialization(ModuleOp module, bool disableRematSplitting) {
   bool changed = false;
   module.walk([&](FuncOp funcOp) {
@@ -1619,6 +1813,13 @@ public:
     hoistConvert(m, disableRematSplitting);
     LLVM_DEBUG({
       DBGS() << "Module after hoisting converts:\n";
+      m.dump();
+    });
+
+    // Canonicalize equivalent encodings of duplicated loads.
+    canonicalizeEquivalentLayouts(m);
+    LLVM_DEBUG({
+      DBGS() << "Module after canonicalizing equivalent layouts:\n";
       m.dump();
     });
 
